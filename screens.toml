@@ -93,6 +93,26 @@ exclude_sector = ["Financial Services", "Real Estate"]
 sort_by = "div_yield:desc"
 top = 25
 
+[buffett]
+description = "Buffett-style value: quality, low debt and growth at a reasonable price today"
+asset_type = "stock"
+where = [
+    "market_cap>=2B",
+    "roe>15",
+    "debt_equity<50",            # a percentage: 50 = 0.5
+    "margin>10",                 # trailing twelve months
+    "margin_low>10",             # ...and in every one of the last ~4 years
+    "fcf_positive_years>=4",
+    "revenue_growth>=5",         # % per year over the last ~3 years
+    "profit_growth>=7",
+    "pe<25",                     # price paid today
+    "fcf_yield>=4",
+]
+# Debt/equity and free cash flow don't mean much for banks and insurers
+exclude_sector = ["Financial Services"]
+sort_by = "fcf_yield:desc"      # cheapest on cash flow first
+top = 25
+
 [etf-discounts]
 description = "ETFs trading below NAV that are cheap to own and large enough"
 asset_type = "etf"

@@ -1219,6 +1219,100 @@ def _fetch_stock_once(ticker: str) -> dict:
     }
 
 
+# ── Multi-year history (annual statements) ────────────────────────────────────
+# These cost two extra requests per ticker, so they're only fetched when a
+# filter or sort uses them, and only for tickers that pass everything else.
+HISTORY_FIELDS = ("margin_low", "fcf_positive_years", "revenue_growth", "profit_growth")
+HISTORY_DAYS   = 30                       # annual reports change rarely
+
+
+def summarize_history(income: pd.DataFrame, cashflow: pd.DataFrame) -> dict:
+    """Consistency and growth from yfinance's annual statements (usually the
+    last four years): the lowest net profit margin of any year, how many
+    years had positive free cash flow, and the yearly growth of revenue and
+    net income."""
+    def row(frame, name):
+        if frame is None or name not in frame.index:
+            return {}
+        return frame.loc[name].dropna().to_dict()
+
+    def growth(values):
+        """Percent per year, first to last report; needs four reports and
+        positive figures at both ends."""
+        if len(values) < 4:
+            return None
+        first, last = min(values), max(values)                   # by date
+        if values[first] <= 0 or values[last] <= 0:
+            return None
+        years = (last - first).days / 365.25
+        return round(float((values[last] / values[first]) ** (1 / years) - 1) * 100, 1)
+
+    # Yahoo doesn't always report "Total Revenue"
+    revenue = row(income, "Total Revenue") or row(income, "Operating Revenue")
+    profit  = row(income, "Net Income")
+    margins = [profit[y] / revenue[y] * 100 for y in revenue if y in profit and revenue[y] > 0]
+    fcf = list(row(cashflow, "Free Cash Flow").values())
+    return {
+        "margin_low":         round(float(min(margins)), 1) if margins else None,
+        "fcf_positive_years": sum(1 for v in fcf if v > 0) if fcf else None,
+        "fcf_years":          len(fcf) or None,
+        "revenue_growth":     growth(revenue),
+        "profit_growth":      growth(profit),
+    }
+
+
+def fetch_history(symbol: str, cache_dir: str | None, cache_only: bool = False) -> dict | None:
+    """summarize_history() for one ticker, from the cache if fresh enough.
+    None when it isn't available."""
+    path = None
+    if cache_dir:
+        path = os.path.join(cache_dir, urllib.parse.quote(symbol, safe="") + ".json")
+        try:
+            with open(path, encoding="utf-8") as f:
+                entry = json.load(f)
+            if (0 <= time.time() - entry["fetched"] <= HISTORY_DAYS * 86400
+                    and set(HISTORY_FIELDS) <= set(entry["data"])):
+                return entry["data"]
+        except (OSError, ValueError, KeyError, TypeError):
+            pass
+    if cache_only:
+        return None
+    for wait in (*RATE_LIMIT_BACKOFF, None):
+        _wait_for_cooldown()
+        try:
+            t = yf.Ticker(symbol)
+            data = summarize_history(t.income_stmt, t.cashflow)
+            break
+        except Exception as e:
+            if not _is_rate_limit(e) or wait is None:
+                return None
+            _start_cooldown(wait)
+    if all(v is None for v in data.values()):
+        return None                        # don't cache an empty answer
+    if path:
+        os.makedirs(cache_dir, exist_ok=True)
+        tmp = f"{path}.{os.getpid()}.{threading.get_ident()}.tmp"
+        try:
+            with open(tmp, "w", encoding="utf-8") as f:
+                json.dump({"fetched": time.time(), "data": data}, f)
+            os.replace(tmp, path)
+        except OSError:
+            pass
+    return data
+
+
+def add_history(stocks: list[dict], cache_dir: str | None, cache_only: bool = False,
+                workers: int = 1) -> int:
+    """Add the history fields to each company in `stocks` (funds have no
+    statements). Returns how many companies had none available."""
+    companies = [s for s in stocks if not s.get("is_fund")]
+    with ThreadPoolExecutor(max_workers=max(1, workers)) as pool:
+        found = list(pool.map(lambda s: fetch_history(s["ticker"], cache_dir, cache_only), companies))
+    for stock, data in zip(companies, found):
+        stock.update(data or {})
+    return sum(1 for data in found if data is None)
+
+
 # ── Signal classifier ─────────────────────────────────────────────────────────
 # Atomic tags a stock can earn. The headline `signal` is derived from these.
 # Values for --signal (and a saved screen's "signal").
@@ -1544,6 +1638,10 @@ FIELDS = {
     "margin":        ("num",  "%",       "profit margin",                          lambda s: s.get("margin")),
     "roe":           ("num",  "%",       "return on equity",                       lambda s: s.get("roe")),
     "debt_equity":   ("num",  "%",       "debt / equity",                          lambda s: s.get("debt_equity")),
+    "margin_low":    ("num",  "%",       "lowest annual profit margin (~4 years)", lambda s: s.get("margin_low")),
+    "fcf_positive_years": ("num", "years", "years of positive free cash flow (of ~4)", lambda s: s.get("fcf_positive_years")),
+    "revenue_growth": ("num", "%",       "revenue growth per year (~3 years)",     lambda s: s.get("revenue_growth")),
+    "profit_growth": ("num",  "%",       "net income growth per year (~3 years)",  lambda s: s.get("profit_growth")),
     "pct_short":     ("num",  "%",       "short interest, % of float",             lambda s: s.get("pct_short")),
     "beta":          ("num",  "",        "beta",                                   lambda s: s.get("beta")),
     # funds
@@ -1959,6 +2057,21 @@ def run_screen(
     return matched, len(results)
 
 
+def history_text(stock: dict) -> str:
+    parts = []
+    if stock.get("roe") is not None:
+        parts.append(f"ROE {stock['roe']:.1f}%")
+    if stock.get("margin_low") is not None:
+        parts.append(f"lowest annual margin {stock['margin_low']:.1f}%")
+    if stock.get("fcf_years"):
+        parts.append(f"FCF positive {stock['fcf_positive_years']} of {stock['fcf_years']} years")
+    if stock.get("revenue_growth") is not None:
+        parts.append(f"revenue {stock['revenue_growth']:+.1f}%/yr")
+    if stock.get("profit_growth") is not None:
+        parts.append(f"profit {stock['profit_growth']:+.1f}%/yr")
+    return ", ".join(parts)
+
+
 # ── Terminal report ───────────────────────────────────────────────────────────
 def print_report(stocks: list[dict], screened: int) -> None:
     W = 68
@@ -2056,6 +2169,8 @@ def print_report(stocks: list[dict], screened: int) -> None:
                    "N/A (bad data)" if s.get("fcf_note") else "N/A")
         print(f"  Debt/Eq: {dte_s:<10}  Margin: {mgn_s}")
         print(f"  FCF Yld: {fcf_s}")
+        if s.get("margin_low") is not None or s.get("fcf_years"):
+            print(f"  History: {history_text(s)}")
         print(f"  Div Yld: {dy_s:<10}  Short : {short_s}")
         print(f"  MnyFlow: {cmf_s}")
         print(f"  vs S&P : {rel_s}")
@@ -2187,6 +2302,19 @@ def save_html_report(stocks: list[dict], screened: int, path: str,
             pb_s += f'<div class="msub">ignored: {s["pb_note"]}</div>'
         peg_s   = f"{s['peg']}x" if s["peg"] is not None else "N/A"
         dte_s   = f"{s['debt_equity']:.0f}%"  if s["debt_equity"] is not None else "N/A"
+        history_html = ""
+        if s.get("margin_low") is not None or s.get("fcf_years"):
+            tiles = (("Return on equity", f"{s['roe']:.1f}%" if s.get("roe") is not None else "N/A"),
+                     ("Lowest annual margin",
+                      f"{s['margin_low']:.1f}%" if s.get("margin_low") is not None else "N/A"),
+                     ("Years of positive FCF",
+                      f"{s['fcf_positive_years']} of {s['fcf_years']}" if s.get("fcf_years") else "N/A"),
+                     ("Revenue growth / yr",
+                      f"{s['revenue_growth']:+.1f}%" if s.get("revenue_growth") is not None else "N/A"),
+                     ("Profit growth / yr",
+                      f"{s['profit_growth']:+.1f}%" if s.get("profit_growth") is not None else "N/A"))
+            history_html = "".join(f'\n            <div><div class="ml">{k}</div><div class="mv">{v}</div></div>'
+                                   for k, v in tiles)
         mgn_s   = f"{s['margin']:.1f}%"       if s["margin"]      is not None else "N/A"
         fcf     = s.get("fcf_yield")
         if fcf is not None:
@@ -2224,7 +2352,7 @@ def save_html_report(stocks: list[dict], screened: int, path: str,
             <div><div class="ml">vs 200-day</div><div class="mv">{ma200_s}</div></div>
             <div><div class="ml">Off 52w high</div><div class="mv">{hi_s}</div></div>
             <div><div class="ml">Debt / equity</div><div class="mv">{dte_s}</div></div>
-            <div><div class="ml">Profit margin</div><div class="mv">{mgn_s}</div></div>
+            <div><div class="ml">Profit margin</div><div class="mv">{mgn_s}</div></div>{history_html}
             <div><div class="ml">FCF yield</div><div class="mv">{fcf_s}</div></div>
             <div><div class="ml">Dividend yield</div><div class="mv">{dy_s}</div></div>
             <div><div class="ml">Short % float</div><div class="mv">{short_s}</div></div>
@@ -2787,6 +2915,16 @@ when STOCK_SCREENER_ASCII is set.
             print(f"\n  Prefetch done: {screened} ticker(s) cached in {os.path.abspath(args.cache_dir)}\n")
             return
         if criteria:
+            used = [getattr(c, "field", None) for c in conditions] + [sort[0] if sort else None]
+            if any(f in HISTORY_FIELDS for f in used):
+                cheap = [c for c in conditions if getattr(c, "field", None) not in HISTORY_FIELDS]
+                candidates = apply_filters(stocks, cheap)
+                print(f"\n  Checking annual statements for {len(candidates)} candidate(s)…")
+                history_dir = None if args.no_cache else os.path.join(args.cache_dir, "history")
+                missing = add_history(candidates, history_dir, CACHE_ONLY, args.workers)
+                if missing:
+                    why = "not cached; run without --cache-only" if CACHE_ONLY else "not available"
+                    print(f"  ⚠ {missing} of them have no annual statements ({why})")
             before = len(stocks)
             stocks = apply_filters(stocks, conditions, sort, args.top)
             print(f"\n  Filters: {before} → {len(stocks)} ticker(s)  ({criteria})")

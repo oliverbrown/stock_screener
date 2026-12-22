@@ -40,7 +40,9 @@ from dataclasses import dataclass, field
 SNAPSHOT_FIELDS = ("price", "change1d", "chg_5d", "rsi", "rvol", "cmf", "earnings_days")
 
 # Fields that can't sensibly become a threshold
-NOT_LEARNABLE = ("ticker", "name", "signal", "tag", "quote_type", "category")
+NOT_LEARNABLE = ("ticker", "name", "signal", "tag", "quote_type", "category",
+                 "margin_low", "fcf_positive_years",
+                 "revenue_growth", "profit_growth")   # only fetched on request
 
 MIN_LIFT = 1.2          # stop when the best next condition removes < ~17% of the rest
 MIN_OTHERS = 10         # a starter screen should leave some look-alikes to look at

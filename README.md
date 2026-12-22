@@ -336,8 +336,8 @@ python3 stock_screener.py --tickers-file my-stocks.txt --screen trim-candidates
 
 [`screens.toml`](screens.toml) ships with examples — `quality-value`,
 `quality-dip`, `oversold-accumulation`, `momentum-leaders`,
-`dividend-income`, `etf-discounts` and `trim-candidates` — and documents
-every setting. Put your own in **`my-screens.toml`** (gitignored), same
+`dividend-income`, `buffett`, `etf-discounts` and `trim-candidates` — and
+documents every setting. Put your own in **`my-screens.toml`** (gitignored), same
 format; a screen there replaces a bundled one with the same name:
 
 ```toml
@@ -348,6 +348,20 @@ sector = ["Technology"]
 no_earnings_within = 7
 sort_by = "pe"
 top = 20
+```
+
+`buffett` looks for Warren Buffett-style value at today's prices: ROE above
+15%, debt/equity below 0.5, profit margin above 10% in each of the last four
+years, positive free cash flow in all four, revenue growing at least 5% a year
+and profit 7%, a P/E under 25 and a free-cash-flow yield of 4% or more. The
+multi-year fields (`margin_low`, `fcf_positive_years`, `revenue_growth`,
+`profit_growth`) come from the annual statements, which are downloaded only for
+tickers that pass the other conditions and cached for 30 days. With
+`--cache-only`, tickers without cached statements don't match, so run it once
+without.
+
+```bash
+python3 stock_screener.py --tickers-file ticker-lists/sp500.txt --screen buffett --output buffett.html
 ```
 
 Command-line options **add to** a screen (`--where`, `--sector`,
